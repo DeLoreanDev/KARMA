@@ -612,12 +612,12 @@ class KarmaApp(ctk.CTk):
         """Wählt die Titelliste aus und füllt die Spaltenauswahl."""
         path = filedialog.askopenfilename(
             title="Titelliste wählen",
-            filetypes=[("Excel-Dateien", "*.xlsx *.xlsm *.xls"), ("Alle Dateien", "*.*")])
+            filetypes=[("Excel-Dateien", "*.xlsx *.xlsm"), ("Alle Dateien", "*.*")])
         if not path:
             return
         try:
             frame = load_purchase(path)
-        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+        except (OSError, ValueError, KeyError, ImportError, zipfile.BadZipFile) as error:
             self.purchase_card.set_file(os.path.basename(path),
                                         f"Konnte nicht gelesen werden: {error}", ok=False)
             self._set_status("Die Titelliste konnte nicht geladen werden.", ERROR_COLOR)
