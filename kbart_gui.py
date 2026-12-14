@@ -14,6 +14,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 import zipfile
 from tkinter import filedialog, ttk
 
@@ -28,15 +29,36 @@ except ImportError as exc:  # pragma: no cover - nur ohne installierte Abhängig
     )
     raise SystemExit(1) from exc
 
+from gokb import VALIDATOR_URL, find_providers, validate_kbart
 from kbart_logic import (
     REQUIRED_KBART_COLUMNS,
-    compare_frames,
+    KbartList,
+    accept_rows,
+    compare_lists,
+    find_doi_notes,
     find_isbn_columns,
+    guess_kind,
     hit_rate,
     load_kbart,
     load_purchase,
     row_identifiers,
+    split_identifiers,
     write_tsv,
+)
+from kbart_widgets import (
+    ACCENT,
+    ACCENT_HOVER,
+    BORDER,
+    ERROR_COLOR,
+    OK_COLOR,
+    PAD,
+    SURFACE,
+    SURFACE_SOFT,
+    TEXT_DIM,
+    WARN_COLOR,
+    FileCard,
+    KbartCard,
+    StatTile,
 )
 
 
@@ -47,30 +69,13 @@ from kbart_logic import (
 APP_NAME = "KARMA"
 APP_SUBTITLE = "KBART-Abgleich mit Titellisten"
 
-# Farbpaare jeweils als (heller Modus, dunkler Modus)
-ACCENT = ("#0f6a7d", "#2b93a8")
-ACCENT_HOVER = ("#0b5361", "#3aa9be")
-SURFACE = ("#ffffff", "#232a2e")
-SURFACE_SOFT = ("#f1f4f6", "#1c2226")
-BORDER = ("#dde3e7", "#333c42")
-TEXT_DIM = ("#66757e", "#93a1a8")
-OK_COLOR = ("#2c6e3f", "#5fb87c")
-WARN_COLOR = ("#9a5b12", "#e0a458")
-ERROR_COLOR = ("#a52a2a", "#e57373")
-
-PAD = 14
-
 # Ab dieser Zeilenzahl wird die Vorschau gekürzt; der Export bleibt vollständig.
 PREVIEW_LIMIT = 500
 
-# Diese KBART-Spalten werden in der Trefferliste angezeigt, sofern vorhanden.
-PREVIEW_COLUMNS = (
-    "publication_title",
-    "print_identifier",
-    "online_identifier",
-    "publication_type",
-    "date_monograph_published_online",
-)
+# Breite der Tabellenspalten in Pixeln; alle übrigen erhalten 240.
+COLUMN_WIDTHS = {"Auswahl": 75, "Zeile": 60, "Typ": 90, "Quelle": 90, "Online-ISBN": 130,
+                 "Print-ISBN": 130, "Hinweis": 440, "Meldung": 340,
+                 "Art": 80, "Spalte": 200, "Befund": 400}
 
 
 # --------------------------------------------------------------------------
@@ -122,93 +127,6 @@ def human_size(path):
 # Oberfläche
 # --------------------------------------------------------------------------
 
-class FileCard(ctk.CTkFrame):
-    """Auswahlkarte für eine Eingabedatei mit Namen, Kennzahlen und Button."""
-
-    # pylint: disable=too-many-ancestors
-
-    def __init__(self, master, title, hint, command):
-        """
-        Erzeugt die Karte.
-
-        Parameters:
-            master: Übergeordnetes Widget.
-            title (str): Überschrift der Karte.
-            hint (str): Erklärender Text unter der Überschrift.
-            command (callable): Wird beim Klick auf den Button aufgerufen.
-        """
-        super().__init__(master, fg_color=SURFACE, border_width=1,
-                         border_color=BORDER, corner_radius=6)
-        self.grid_columnconfigure(0, weight=1)
-
-        ctk.CTkLabel(self, text=title, anchor="w",
-                     font=ctk.CTkFont(size=13, weight="bold")).grid(
-                         row=0, column=0, sticky="ew", padx=PAD, pady=(PAD, 0))
-
-        self.hint_label = ctk.CTkLabel(self, text=hint, anchor="w", justify="left",
-                                       text_color=TEXT_DIM, font=ctk.CTkFont(size=11))
-        self.hint_label.grid(row=1, column=0, sticky="ew", padx=PAD, pady=(2, 8))
-
-        self.name_label = ctk.CTkLabel(self, text="Keine Datei gewählt", anchor="w",
-                                       justify="left", font=ctk.CTkFont(size=12))
-        self.name_label.grid(row=2, column=0, sticky="ew", padx=PAD)
-
-        self.meta_label = ctk.CTkLabel(self, text="", anchor="w", justify="left",
-                                       text_color=TEXT_DIM, font=ctk.CTkFont(size=11))
-        self.meta_label.grid(row=3, column=0, sticky="ew", padx=PAD, pady=(1, 0))
-
-        self.button = ctk.CTkButton(self, text="Auswählen", width=110, height=30,
-                                    command=command, fg_color=ACCENT,
-                                    hover_color=ACCENT_HOVER)
-        self.button.grid(row=4, column=0, sticky="w", padx=PAD, pady=(10, PAD))
-
-    def set_file(self, name, meta, ok=True):
-        """
-        Zeigt die gewählte Datei an.
-
-        Parameters:
-            name (str): Dateiname.
-            meta (str): Zusatzangaben wie Zeilenzahl und Größe.
-            ok (bool): False färbt die Zusatzangabe als Fehler ein.
-        """
-        self.name_label.configure(text=name)
-        self.meta_label.configure(text=meta, text_color=TEXT_DIM if ok else ERROR_COLOR)
-        self.button.configure(text="Andere Datei")
-
-
-class StatTile(ctk.CTkFrame):
-    """Kachel für eine Kennzahl des Abgleichs."""
-
-    # pylint: disable=too-many-ancestors
-
-    def __init__(self, master, label, color=None):
-        """
-        Erzeugt die Kachel.
-
-        Parameters:
-            master: Übergeordnetes Widget.
-            label (str): Beschriftung unter der Zahl.
-            color: Farbpaar für die Zahl oder None für Standardfarbe.
-        """
-        super().__init__(master, fg_color=SURFACE_SOFT, corner_radius=6)
-        self.value_label = ctk.CTkLabel(self, text="\u2013",
-                                        font=ctk.CTkFont(size=24, weight="bold"))
-        if color:
-            self.value_label.configure(text_color=color)
-        self.value_label.pack(anchor="w", padx=PAD, pady=(10, 0))
-        ctk.CTkLabel(self, text=label, text_color=TEXT_DIM,
-                     font=ctk.CTkFont(size=11)).pack(anchor="w", padx=PAD, pady=(0, 10))
-
-    def set_value(self, value):
-        """
-        Setzt die angezeigte Zahl.
-
-        Parameters:
-            value (str): Anzuzeigender Text.
-        """
-        self.value_label.configure(text=value)
-
-
 class KarmaApp(ctk.CTk):
     """Hauptfenster der Anwendung."""
 
@@ -218,15 +136,23 @@ class KarmaApp(ctk.CTk):
         """Baut das Fenster und initialisiert den Zustand."""
         super().__init__()
         self.title(f"{APP_NAME} \u2013 {APP_SUBTITLE}")
-        self.geometry("1020x820")
-        self.minsize(900, 660)
+        # Mittig platzieren, sonst können die Speichern-Knöpfe unter dem Bildschirmrand liegen.
+        hoehe = max(660, min(900, self.winfo_screenheight() - 120))
+        links = max(0, (self.winfo_screenwidth() - 1160) // 2)
+        oben = max(0, (self.winfo_screenheight() - hoehe - 80) // 2)
+        self.geometry(f"1160x{hoehe}+{links}+{oben}")
+        self.minsize(1060, 660)
 
-        self.kbart_path = None
+        self.kbarts = {}
         self.purchase_path = None
-        self.kbart_df = None
         self.purchase_df = None
+        self.result = None
         self.result_df = None
         self.missing_df = None
+        self.accepted = set()
+        self.duplicate_labels = {}
+        self.providers = {}
+        self.suggested_publisher = ""
         self.isbn_columns = []
         self.all_columns_label = ""
         self.events = queue.Queue()
@@ -236,7 +162,7 @@ class KarmaApp(ctk.CTk):
 
         self._build_header()
         self._build_files()
-        self._build_options()
+        self._build_gokb(self._build_options())
         self._build_action()
         self._build_results()
         self._build_status()
@@ -271,10 +197,8 @@ class KarmaApp(ctk.CTk):
         row.grid(row=1, column=0, sticky="ew", padx=PAD, pady=(PAD, 0))
         row.grid_columnconfigure((0, 1), weight=1, uniform="files")
 
-        self.kbart_card = FileCard(
-            row, "1 \u00b7 KBART-Datei",
-            "Tab-getrennte Datei des Anbieters (.txt oder .tsv)",
-            self._choose_kbart)
+        self.kbart_card = KbartCard(
+            row, self._choose_kbart, self._change_kind, self._remove_kbart)
         self.kbart_card.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
 
         self.purchase_card = FileCard(
@@ -284,7 +208,12 @@ class KarmaApp(ctk.CTk):
         self.purchase_card.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
 
     def _build_options(self):
-        """Erzeugt die Spaltenauswahl und die Zusatzoptionen."""
+        """
+        Erzeugt die Spaltenauswahl und die Zusatzoptionen.
+
+        Returns:
+            ctk.CTkFrame: Rahmen der Optionen.
+        """
         box = ctk.CTkFrame(self, fg_color=SURFACE, border_width=1,
                            border_color=BORDER, corner_radius=6)
         box.grid(row=2, column=0, sticky="ew", padx=PAD, pady=PAD)
@@ -312,6 +241,32 @@ class KarmaApp(ctk.CTk):
         self.serial_check.select()
         self.serial_check.grid(row=2, column=0, columnspan=2, sticky="w",
                                padx=PAD, pady=(12, PAD))
+        return box
+
+    def _build_gokb(self, box):
+        """
+        Erzeugt die Verlagssuche und den Knopf für den Validator der GOKB.
+
+        Parameters:
+            box (ctk.CTkFrame): Rahmen der Optionen.
+        """
+        zeile = ctk.CTkFrame(box, fg_color="transparent")
+        zeile.grid(row=2, column=1, sticky="e", padx=PAD, pady=(12, PAD))
+        ctk.CTkLabel(zeile, text="GOKB:", text_color=TEXT_DIM,
+                     font=ctk.CTkFont(size=12)).pack(side="left", padx=(0, 6))
+        self.provider_box = ctk.CTkComboBox(zeile, values=[], width=210, height=28,
+                                            command=self._open_provider)
+        self.provider_box.set("")
+        self.provider_box.pack(side="left")
+        self.provider_button = ctk.CTkButton(
+            zeile, text="Verlag öffnen", width=110, height=28, command=self._open_provider,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER)
+        self.provider_button.pack(side="left", padx=6)
+        self.validate_button = ctk.CTkButton(
+            zeile, text="KBART prüfen", width=110, height=28, command=self._start_validation,
+            fg_color="transparent", border_width=1, border_color=ACCENT,
+            text_color=ACCENT, hover_color=SURFACE_SOFT)
+        self.validate_button.pack(side="left")
 
     def _build_action(self):
         """Erzeugt die Schaltfläche zum Start und den Fortschrittsbalken."""
@@ -357,13 +312,27 @@ class KarmaApp(ctk.CTk):
         self.tabs.add("Gefundene Titel")
         self.tabs.add("Fehlende ISBN")
         self.tabs.add("Hinweise")
+        self.tabs.add("Duplikate")
+        self.tabs.add("Validator")
 
         self.hits_tree = self._make_tree(self.tabs.tab("Gefundene Titel"),
-                                         ("Titel", "Print-ISBN", "Online-ISBN", "Typ"))
+                                         ("Titel", "Print-ISBN", "Online-ISBN", "Typ", "Quelle"))
         self.missing_tree = self._make_tree(self.tabs.tab("Fehlende ISBN"),
                                             ("Zeile", "ISBN aus der Titelliste"))
         self.notes_tree = self._make_tree(self.tabs.tab("Hinweise"),
                                           ("Zeile", "Titel", "Hinweis"))
+
+        ctk.CTkLabel(
+            self.tabs.tab("Duplikate"), anchor="w", text_color=TEXT_DIM,
+            text="Zeilen mit \u2610 wurden nicht übernommen. Nach der Prüfung anklicken, "
+                 "um sie in die neue KBART aufzunehmen.",
+            font=ctk.CTkFont(size=11)).pack(fill="x", padx=4)
+        self.duplicates_tree = self._make_tree(
+            self.tabs.tab("Duplikate"),
+            ("Auswahl", "Quelle", "Zeile", "Titel", "Online-ISBN", "Print-ISBN", "Meldung"))
+        self.duplicates_tree.bind("<ButtonRelease-1>", self._on_duplicate_click)
+        self.validation_tree = self._make_tree(
+            self.tabs.tab("Validator"), ("Datei", "Zeile", "Art", "Spalte", "Befund"))
 
         exports = ctk.CTkFrame(area, fg_color="transparent")
         exports.grid(row=2, column=0, sticky="ew", pady=(PAD, 0))
@@ -380,6 +349,13 @@ class KarmaApp(ctk.CTk):
             fg_color="transparent", border_width=1, border_color=ACCENT,
             text_color=ACCENT, hover_color=SURFACE_SOFT)
         self.export_missing_button.pack(side="left", padx=8)
+
+        self.export_report_button = ctk.CTkButton(
+            exports, text="Fehlerbericht speichern", width=190, height=34,
+            state="disabled", command=self._export_report,
+            fg_color="transparent", border_width=1, border_color=ACCENT,
+            text_color=ACCENT, hover_color=SURFACE_SOFT)
+        self.export_report_button.pack(side="left")
 
     def _build_status(self):
         """Erzeugt die Statuszeile am unteren Fensterrand."""
@@ -406,8 +382,7 @@ class KarmaApp(ctk.CTk):
                             selectmode="browse", style="Karma.Treeview")
         for name in columns:
             tree.heading(name, text=name)
-            width = 90 if name in ("Zeile", "Typ") else 240
-            tree.column(name, width=width, anchor="w", stretch=True)
+            tree.column(name, width=COLUMN_WIDTHS.get(name, 240), anchor="w", stretch=True)
 
         scroll = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
@@ -452,42 +427,186 @@ class KarmaApp(ctk.CTk):
         self.status.configure(text=text, text_color=color or TEXT_DIM)
 
     def _choose_kbart(self):
-        """Wählt die KBART-Datei aus und prüft ihre Pflichtspalten."""
-        path = filedialog.askopenfilename(
-            title="KBART-Datei wählen",
+        """Lädt eine oder mehrere KBART-Dateien und prüft ihre Pflichtspalten."""
+        pfade = filedialog.askopenfilenames(
+            title="KBART-Dateien wählen",
             filetypes=[("KBART / Tab-getrennt", "*.txt *.tsv *.csv"), ("Alle Dateien", "*.*")])
-        if not path:
+        if not pfade:
             return
-        try:
-            frame = load_kbart(path)
-        except (OSError, UnicodeDecodeError, pd.errors.ParserError,
-                pd.errors.EmptyDataError) as error:
-            self.kbart_card.set_file(os.path.basename(path),
-                                     f"Konnte nicht gelesen werden: {error}", ok=False)
-            self._set_status("Die KBART-Datei konnte nicht geladen werden.", ERROR_COLOR)
-            self.kbart_df = None
-            self._refresh_start_state()
-            return
+        fehler = []
+        for pfad in pfade:
+            name = os.path.basename(pfad)
+            try:
+                frame = load_kbart(pfad)
+            except (OSError, UnicodeDecodeError, pd.errors.ParserError,
+                    pd.errors.EmptyDataError) as error:
+                fehler.append(f"{name} konnte nicht gelesen werden ({error})")
+                continue
+            fehlend = [c for c in REQUIRED_KBART_COLUMNS if c not in frame.columns]
+            if fehlend:
+                fehler.append(f"{name}: Pflichtspalte fehlt ({', '.join(fehlend)})")
+                continue
+            art = self.kbarts[pfad].kind if pfad in self.kbarts else guess_kind(name)
+            self.kbarts[pfad] = KbartList(art, name, frame)
 
-        fehlend = [c for c in REQUIRED_KBART_COLUMNS if c not in frame.columns]
-        if fehlend:
-            self.kbart_card.set_file(
-                os.path.basename(path),
-                "Pflichtspalte fehlt: " + ", ".join(fehlend), ok=False)
-            self._set_status("Die Datei enthält nicht die erwarteten KBART-Spalten.",
-                             ERROR_COLOR)
-            self.kbart_df = None
-            self._refresh_start_state()
-            return
+        self._set_status("KBART-Dateien geladen. Bitte die Art der Listen prüfen.")
+        self._refresh_kbarts()
+        if fehler:
+            self._set_status("Nicht geladen: " + "; ".join(fehler), ERROR_COLOR)
 
-        self.kbart_path = path
-        self.kbart_df = frame
-        self.kbart_card.set_file(
-            os.path.basename(path),
-            f"{format_number(len(frame))} Zeilen \u00b7 {len(frame.columns)} Spalten "
-            f"\u00b7 {human_size(path)}")
-        self._set_status("KBART-Datei geladen.")
+    def _change_kind(self, pfad, art):
+        """
+        Ändert die Art einer KBART-Datei.
+
+        Parameters:
+            pfad (str): Pfad der Datei.
+            art (str): Eintrag aus LIST_KINDS.
+        """
+        self.kbarts[pfad] = self.kbarts[pfad]._replace(kind=art)
+
+    def _remove_kbart(self, pfad):
+        """
+        Entfernt eine KBART-Datei aus dem Abgleich.
+
+        Parameters:
+            pfad (str): Pfad der Datei.
+        """
+        del self.kbarts[pfad]
+        self._set_status("KBART-Datei entfernt.")
+        self._refresh_kbarts()
+
+    def _refresh_kbarts(self):
+        """Aktualisiert die Dateiliste und die Startschaltfläche."""
+        self.kbart_card.show_files(self.kbarts)
+        self._suggest_publisher()
         self._refresh_start_state()
+
+    def _suggest_publisher(self):
+        """Schlägt den häufigsten Verlag der ersten KBART vor, ohne Eingaben zu ersetzen."""
+        if self.provider_box.get().strip() != self.suggested_publisher:
+            return
+        verlag = ""
+        for entry in self.kbarts.values():
+            if "publisher_name" in entry.frame.columns:
+                verlag = entry.frame["publisher_name"].str.strip().mode().get(0, "")
+                break
+        self.suggested_publisher = verlag
+        self.provider_box.set(verlag)
+
+    # -- GOKB --------------------------------------------------------------
+
+    def _open_provider(self, _choice=None):
+        """
+        Öffnet die GOKB-Seite des Verlags oder sucht ihn zuerst.
+
+        Parameters:
+            _choice (str): Gewählter Listeneintrag; gelesen wird das Eingabefeld.
+        """
+        name = self.provider_box.get().strip()
+        if name in self.providers:
+            webbrowser.open(self.providers[name])
+            self._set_status(f"GOKB-Seite geöffnet: {name}")
+            return
+        if not name:
+            self._set_status("Bitte einen Verlagsnamen eingeben.", WARN_COLOR)
+            return
+        self.provider_button.configure(state="disabled")
+        self._set_status(f"Suche \u201e{name}\u201c in der GOKB \u2026")
+        threading.Thread(target=self._provider_worker, args=(name,), daemon=True).start()
+
+    def _start_validation(self):
+        """Prüft alle geladenen KBART-Dateien mit dem Validator der GOKB."""
+        if not self.kbarts:
+            self._set_status("Bitte zuerst eine KBART-Datei hinzufügen.", WARN_COLOR)
+            return
+        self.validate_button.configure(state="disabled", text="Prüfung läuft")
+        self._set_status("Die GOKB prüft die KBART-Dateien. Bei großen Dateien dauert "
+                         "das mehrere Minuten \u2026")
+        threading.Thread(target=self._validation_worker, args=(dict(self.kbarts),),
+                         daemon=True).start()
+
+    def _validation_worker(self, kbarts):
+        """
+        Prüft KBART-Dateien nacheinander und meldet die Ergebnisse über die Queue.
+
+        Parameters:
+            kbarts (dict): KbartList je Dateipfad.
+        """
+        ergebnisse = []
+        for pfad, entry in kbarts.items():
+            pruefung, fehler = None, ""
+            try:
+                pruefung = validate_kbart(pfad)
+            # Jeder Fehler muss die Oberfläche erreichen, sonst bleibt der Knopf gesperrt.
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                fehler = f"{type(error).__name__}: {error}"
+            ergebnisse.append((entry.name, pruefung, fehler, find_doi_notes(entry.frame)))
+        self.events.put(("validated", ergebnisse))
+
+    def _show_validation(self, ergebnisse):
+        """
+        Zeigt die Befunde des Validators und auffällige DOIs an.
+
+        Parameters:
+            ergebnisse (list): Dateiname, Validation oder None, Fehlertext und
+                DOI-Hinweise je Datei.
+        """
+        self.validate_button.configure(state="normal", text="KBART prüfen")
+        self.validation_tree.delete(*self.validation_tree.get_children())
+        texte = []
+        for name, pruefung, fehler, hinweise in ergebnisse:
+            befunde = pruefung.entries if pruefung else []
+            for eintrag in befunde[:PREVIEW_LIMIT] + hinweise[:PREVIEW_LIMIT]:
+                self.validation_tree.insert("", "end", values=(name, *eintrag))
+            if pruefung is None:
+                text = f"Prüfung nicht möglich ({fehler}), alternativ {VALIDATOR_URL}"
+            elif pruefung.valid:
+                text = "valide"
+            else:
+                anzahl = sum(art == "Fehler" for _, art, _, _ in befunde)
+                text = f"nicht valide, {format_number(anzahl)} Fehler"
+            if hinweise:
+                text += f", auffällige DOIs: {format_number(len(hinweise))}"
+            if max(len(befunde), len(hinweise)) > PREVIEW_LIMIT:
+                text += f" (je Art werden höchstens {PREVIEW_LIMIT} Befunde angezeigt)"
+            texte.append(f"{name}: {text}")
+        self.tabs.set("Validator")
+        unauffaellig = all(pruefung and pruefung.valid and not hinweise
+                           for _, pruefung, _, hinweise in ergebnisse)
+        self._set_status(" \u00b7 ".join(texte), OK_COLOR if unauffaellig else WARN_COLOR)
+
+    def _provider_worker(self, name):
+        """
+        Sucht einen Verlag in der GOKB und meldet das Ergebnis über die Queue.
+
+        Parameters:
+            name (str): Gesuchter Verlag.
+        """
+        try:
+            self.events.put(("providers", find_providers(name)))
+        # Jeder Fehler muss die Oberfläche erreichen, sonst bleibt der Knopf gesperrt.
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self.events.put(("provider_error", f"{type(error).__name__}: {error}"))
+
+    def _show_providers(self, providers):
+        """
+        Öffnet einen eindeutigen Treffer oder bietet mehrere zur Auswahl an.
+
+        Parameters:
+            providers (dict): Adresse der GOKB-Seite je Anbietername.
+        """
+        self.provider_button.configure(state="normal")
+        self.providers = providers
+        self.provider_box.configure(values=list(providers))
+        if len(providers) == 1:
+            self.suggested_publisher = next(iter(providers))
+            self.provider_box.set(self.suggested_publisher)
+            self._open_provider()
+        elif providers:
+            self._set_status(f"{len(providers)} Verlage in der GOKB gefunden. "
+                             "Bitte in der Liste neben GOKB auswählen.")
+        else:
+            self._set_status("Kein passender Verlag in der GOKB gefunden.", WARN_COLOR)
 
     def _choose_purchase(self):
         """Wählt die Titelliste aus und füllt die Spaltenauswahl."""
@@ -518,7 +637,7 @@ class KarmaApp(ctk.CTk):
         self.purchase_card.set_file(
             os.path.basename(path),
             f"{format_number(len(frame))} Zeilen \u00b7 {len(frame.columns)} Spalten "
-            f"\u00b7 {human_size(path)}")
+            f"\u00b7 {human_size(path)} \u00b7 Überschriften in Zeile {frame.index[0] + 1}")
 
         spalten = list(frame.columns)
         self.isbn_columns = find_isbn_columns(spalten)
@@ -561,7 +680,7 @@ class KarmaApp(ctk.CTk):
 
     def _refresh_start_state(self):
         """Aktiviert die Startschaltfläche, sobald beide Dateien geladen sind."""
-        bereit = self.kbart_df is not None and self.purchase_df is not None
+        bereit = bool(self.kbarts) and self.purchase_df is not None
         self.start_button.configure(state="normal" if bereit else "disabled")
         if bereit:
             self._set_status("Bereit für den Abgleich.")
@@ -573,6 +692,7 @@ class KarmaApp(ctk.CTk):
         self.start_button.configure(state="disabled", text="Abgleich läuft \u2026")
         self.export_kbart_button.configure(state="disabled")
         self.export_missing_button.configure(state="disabled")
+        self.export_report_button.configure(state="disabled")
         self.progress.configure(mode="indeterminate")
         self.progress.start()
         self._set_status("Die Dateien werden verglichen \u2026")
@@ -581,20 +701,21 @@ class KarmaApp(ctk.CTk):
         drop_serials = bool(self.serial_check.get())
 
         thread = threading.Thread(target=self._worker,
-                                  args=(columns, drop_serials), daemon=True)
+                                  args=(list(self.kbarts.values()), columns, drop_serials),
+                                  daemon=True)
         thread.start()
 
-    def _worker(self, columns, drop_serials):
+    def _worker(self, kbarts, columns, drop_serials):
         """
         Fuehrt den Abgleich aus und meldet das Ergebnis über die Queue.
 
         Parameters:
+            kbarts (list): KBART-Dateien als KbartList.
             columns (list): Auszuwertende ISBN-Spalten.
             drop_serials (bool): Zeitschriften entfernen.
         """
         try:
-            ergebnis = compare_frames(self.kbart_df, self.purchase_df,
-                                      columns, drop_serials)
+            ergebnis = compare_lists(kbarts, self.purchase_df, columns, drop_serials)
             self.events.put(("done", ergebnis))
         # Jeder Fehler muss die Oberfläche erreichen, sonst bleibt sie im Wartezustand.
         except Exception as error:  # pylint: disable=broad-exception-caught
@@ -607,6 +728,13 @@ class KarmaApp(ctk.CTk):
                 art, nutzlast = self.events.get_nowait()
                 if art == "done":
                     self._show_results(nutzlast)
+                elif art == "providers":
+                    self._show_providers(nutzlast)
+                elif art == "validated":
+                    self._show_validation(nutzlast)
+                elif art == "provider_error":
+                    self.provider_button.configure(state="normal")
+                    self._set_status(f"GOKB nicht erreichbar: {nutzlast}", ERROR_COLOR)
                 elif art == "error":
                     self.progress.stop()
                     self.progress.configure(mode="determinate")
@@ -633,23 +761,16 @@ class KarmaApp(ctk.CTk):
         self.progress.set(1)
         self.start_button.configure(state="normal", text="Abgleich starten")
 
-        self.result_df = treffer
+        self.result = ergebnis
         self.missing_df = fehlend
+        self.accepted = set()
 
         self.tile_notes.set_value(format_number(len(hinweise)))
-        self.tile_hits.set_value(format_number(len(treffer)))
         self.tile_missing.set_value(format_number(len(fehlend)))
         self.tile_rate.set_value(f"{hit_rate(ergebnis):.1f} %".replace(".", ","))
 
-        self.hits_tree.delete(*self.hits_tree.get_children())
-        spalten = [c for c in PREVIEW_COLUMNS if c in treffer.columns]
-        for _, zeile in treffer.head(PREVIEW_LIMIT).iterrows():
-            self.hits_tree.insert("", "end", values=(
-                display_value(zeile.get("publication_title", "")),
-                display_value(zeile.get("print_identifier", "")),
-                display_value(zeile.get("online_identifier", "")),
-                display_value(zeile.get("publication_type", "")),
-            ))
+        self._show_hits()
+        self._show_duplicates()
 
         self.missing_tree.delete(*self.missing_tree.get_children())
         for zeile in fehlend.head(PREVIEW_LIMIT).itertuples(index=False):
@@ -659,18 +780,93 @@ class KarmaApp(ctk.CTk):
         for zeile in hinweise.head(PREVIEW_LIMIT).itertuples(index=False):
             self.notes_tree.insert("", "end", values=tuple(zeile))
 
-        self.export_kbart_button.configure(state="normal" if len(treffer) else "disabled")
         self.export_missing_button.configure(state="normal" if len(fehlend) else "disabled")
+        self.export_report_button.configure(
+            state="disabled" if ergebnis.duplicates.empty else "normal")
 
-        hinweis = ""
+        hinweis = " Alle Titel der Kaufdatei sind vorhanden." if ergebnis.all_found else ""
+        if len(ergebnis.held_back):
+            hinweis += (" Wegen doppelter ISBN nicht übernommene Zeilen: "
+                       f"{format_number(len(ergebnis.held_back))}, siehe Duplikate.")
         if len(hinweise):
-            hinweis = f" Hinweise zur Titelliste: {format_number(len(hinweise))}."
+            hinweis += f" Hinweise zur Titelliste: {format_number(len(hinweise))}."
         if max(len(treffer), len(fehlend), len(hinweise)) > PREVIEW_LIMIT:
             hinweis += (f" Die Vorschau zeigt die ersten {PREVIEW_LIMIT} Zeilen, "
                         "der Export enthält alle.")
         self._set_status(
-            f"Abgleich abgeschlossen \u00b7 {len(spalten)} KBART-Spalten übernommen."
-            + hinweis, OK_COLOR)
+            f"Abgleich abgeschlossen \u00b7 {len(treffer.columns)} KBART-Spalten übernommen."
+            + hinweis, WARN_COLOR if len(ergebnis.held_back) else OK_COLOR)
+
+    def _show_hits(self):
+        """Zeigt die Treffer einschließlich der von Hand übernommenen Zeilen."""
+        self.result_df = accept_rows(self.result, self.accepted)
+        self.tile_hits.set_value(format_number(len(self.result_df)))
+        self.export_kbart_button.configure(
+            state="normal" if len(self.result_df) else "disabled")
+
+        self.hits_tree.delete(*self.hits_tree.get_children())
+        for label, zeile in self.result_df.head(PREVIEW_LIMIT).iterrows():
+            self.hits_tree.insert("", "end", values=(
+                display_value(zeile.get("publication_title", "")),
+                display_value(zeile.get("print_identifier", "")),
+                display_value(zeile.get("online_identifier", "")),
+                display_value(zeile.get("publication_type", "")),
+                self.result.sources[label],
+            ))
+
+    def _show_duplicates(self):
+        """Zeigt zuerst die auswählbaren Zeilen, dann weitere Fehler und Hinweise."""
+        meldungen = pd.concat([self.result.duplicates, self.result.print_notes])
+        auswahl = meldungen.index.isin(self.result.held_back.index)
+        tabelle = pd.concat([meldungen[auswahl], meldungen[~auswahl].head(PREVIEW_LIMIT)])
+
+        self.duplicates_tree.delete(*self.duplicates_tree.get_children())
+        self.duplicate_labels = {}
+        for position, zeile in enumerate(tabelle.itertuples()):
+            marke = ""
+            if position < auswahl.sum():
+                marke = "\u2611" if zeile.Index in self.accepted else "\u2610"
+            eintrag = self.duplicates_tree.insert("", "end", values=(
+                marke, zeile.Quelle, zeile.Zeilennummer_KBART,
+                display_value(zeile.publication_title),
+                display_value(zeile.online_identifier), display_value(zeile.print_identifier),
+                zeile.Meldung))
+            if marke:
+                self.duplicate_labels[eintrag] = zeile.Index
+
+    def _on_duplicate_click(self, event):
+        """
+        Übernimmt die angeklickte Zeile oder nimmt sie wieder heraus.
+
+        Parameters:
+            event (tk.Event): Mausklick in der Tabelle.
+        """
+        eintrag = self.duplicates_tree.identify_row(event.y)
+        if eintrag in self.duplicate_labels:
+            self._toggle_accepted(self.duplicate_labels[eintrag])
+
+    def _toggle_accepted(self, label):
+        """
+        Schaltet eine zurückgehaltene Zeile um.
+
+        Je online_identifier bleibt höchstens eine Zeile ausgewählt, damit die
+        neue KBART keine Dopplung enthält.
+
+        Parameters:
+            label (int): Indexwert der KBART-Zeile.
+        """
+        if label in self.accepted:
+            self.accepted.remove(label)
+        else:
+            online = self.result.held_back["online_identifier"]
+            werte = split_identifiers(online[label])
+            self.accepted = {andere for andere in self.accepted
+                             if set(werte).isdisjoint(split_identifiers(online[andere]))}
+            self.accepted.add(label)
+        self._show_hits()
+        ausschnitt = self.duplicates_tree.yview()[0]
+        self._show_duplicates()
+        self.duplicates_tree.yview_moveto(ausschnitt)
 
     # -- Export ------------------------------------------------------------
 
@@ -703,6 +899,23 @@ class KarmaApp(ctk.CTk):
             return
         try:
             write_tsv(self.missing_df, pfad)
+        except OSError as error:
+            self._set_status(f"Speichern fehlgeschlagen: {error}", ERROR_COLOR)
+            return
+        self._set_status(f"Gespeichert: {pfad}", OK_COLOR)
+
+    def _export_report(self):
+        """Speichert alle mehrfach vergebenen Online-ISBNs für den Verlag."""
+        if self.result is None or self.result.duplicates.empty:
+            return
+        pfad = filedialog.asksaveasfilename(
+            defaultextension=".tsv", filetypes=[("TSV", "*.tsv")],
+            initialfile="fehlerbericht_verlag.tsv",
+            title="Fehlerbericht speichern")
+        if not pfad:
+            return
+        try:
+            write_tsv(self.result.duplicates, pfad)
         except OSError as error:
             self._set_status(f"Speichern fehlgeschlagen: {error}", ERROR_COLOR)
             return

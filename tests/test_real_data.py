@@ -10,7 +10,16 @@ from pathlib import Path
 
 import pytest
 
-from kbart_logic import compare_frames, find_isbn_columns, load_kbart, load_purchase
+from kbart_logic import (
+    KbartList,
+    compare_frames,
+    compare_lists,
+    find_doi_notes,
+    find_isbn_columns,
+    guess_kind,
+    load_kbart,
+    load_purchase,
+)
 
 DATA = Path(__file__).resolve().parent.parent / "testdaten"
 PURCHASE = DATA / "Cambridge_einzeltitel_Stand_2026_09_02.xlsx"
@@ -88,22 +97,87 @@ def test_cleaned_purchase_file_reports_wiki_line_numbers():
     assert result.missing["Zeilennummer_Kaufdatei"].tolist() == [44, 67, 276, 282]
 
 
+CANCELLED_NOTE = "Storniert laut Selektionscode d: vor dem Abgleich entfernen"
+ORDERED_NOTE = "Bestellt laut Selektionscode a: fehlt eventuell noch in der KBART"
+
+
 def test_unfiltered_purchase_file_notes():
-    """UC-08: Die beiden Ocu-Titel der Kaufdatei werden gemeldet."""
+    """UC-08: Stornierter Titel, bestellte Titel und der Ocu ohne ISBN werden gemeldet."""
     notes = run(CURRENT).notes
-    assert notes["Zeilennummer_Kaufdatei"].tolist() == [147, 264]
+    assert notes["Zeilennummer_Kaufdatei"].tolist() == [116, 173, 196, 264]
     assert notes["Hinweis"].tolist() == [
-        "Ocu: ISBN nicht in der KBART gefunden",
+        CANCELLED_NOTE,
+        ORDERED_NOTE,
+        ORDERED_NOTE,
         "Prüfen: leere ISBN, Ocu oder bestellt? (BBG: Ocu)",
     ]
 
 
 @pytest.mark.skipif(not PURCHASE_283.exists(), reason="283er-Kaufdatei fehlt")
-def test_cleaned_purchase_file_has_no_notes():
-    """UC-08: Nach der Bereinigung von Hand gibt es keine Hinweise mehr."""
-    assert run(CURRENT, PURCHASE_283).notes.empty
+def test_cleaned_purchase_file_only_reports_ordered_titles():
+    """Nach der Bereinigung von Hand bleiben nur die beiden bestellten Titel."""
+    notes = run(CURRENT, PURCHASE_283).notes
+    assert notes["Zeilennummer_Kaufdatei"].tolist() == [171, 194]
+    assert notes["Hinweis"].tolist() == [ORDERED_NOTE, ORDERED_NOTE]
 
 
 def test_all_lines_of_biblioscout_are_read():
     """Anführungszeichen in Titeln dürfen keine Zeilen verschlucken."""
     assert len(load_kbart(BIBLIOSCOUT)) == 4617
+
+
+def test_biblioscout_duplicates():
+    """UC-04: Schorn ist der einzige Fehler, VersVG und Asclepius sind Hinweise."""
+    result = run(BIBLIOSCOUT)
+    assert result.duplicates["Zeilennummer_KBART"].tolist() == [3679, 3680, 3681]
+
+    notes = result.print_notes
+    versvg = notes[notes["print_identifier"] == "978-3-7046-6781-6"]
+    assert versvg["Zeilennummer_KBART"].tolist() == [3188, *range(4263, 4273)]
+    asclepius = notes[notes["print_identifier"] == "978-3-515-12197-2"]
+    assert len(asclepius) == 2
+    assert asclepius["Meldung"].str.endswith("verschiedene Titel").all()
+
+
+@pytest.mark.parametrize("path", [CURRENT, WITHDRAWN, COMBINED])
+def test_cambridge_lists_have_no_repeated_online_identifier(path):
+    """UC-04: In den Cambridge-Listen wird nichts zurückgehalten."""
+    result = run(path)
+    assert result.duplicates.empty
+    assert result.held_back.empty
+
+
+def run_lists(*paths):
+    """Gleicht mehrere KBART-Dateien gemeinsam mit den 283 Titeln ab."""
+    purchase = load_purchase(PURCHASE_283)
+    lists = [KbartList(guess_kind(path.name), path.name, load_kbart(path)) for path in paths]
+    return compare_lists(lists, purchase, find_isbn_columns(purchase.columns))
+
+
+@pytest.mark.skipif(not PURCHASE_283.exists(), reason="283er-Kaufdatei fehlt")
+def test_current_and_withdrawn_list_give_the_combined_wiki_result():
+    """UC-05: Zwei Listen zusammen ergeben dieselben 283 Titel wie die Kombi-Liste."""
+    result = run_lists(WITHDRAWN, CURRENT)
+    expected = load_kbart(DATA / "kbart_gefiltert_laufendundwithdrawn.tsv")
+    assert sorted(result.filtered["online_identifier"]) == sorted(expected["online_identifier"])
+    assert result.all_found
+    withdrawn = result.notes[result.notes["Hinweis"].str.startswith("In Withdrawn")]
+    assert withdrawn["Zeilennummer_Kaufdatei"].tolist() == [44, 67, 276, 282]
+
+
+@pytest.mark.skipif(not PURCHASE_283.exists(), reason="283er-Kaufdatei fehlt")
+def test_overlapping_lists_do_not_repeat_titles():
+    """UC-06: Kombi-Liste und Withdrawn-Liste enthalten dieselben vier Titel."""
+    result = run_lists(COMBINED, WITHDRAWN)
+    assert len(result.filtered) == 283
+    assert result.filtered["online_identifier"].is_unique
+    assert result.notes["Hinweis"].str.startswith("Sowohl in Global als auch").sum() == 4
+
+
+@pytest.mark.parametrize("path, lines", [
+    (BIBLIOSCOUT, [233, 494, 1311, 3053, 3123, 3423, 3424]),
+    (CURRENT, []),
+])
+def test_suspicious_dois(path, lines):
+    """UC-07: BiblioScout enthält sieben Nummern mit 99., Cambridge keine."""
+    assert [note[0] for note in find_doi_notes(load_kbart(path))] == lines
